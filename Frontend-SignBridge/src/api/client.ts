@@ -226,6 +226,10 @@ export const authApi = {
   /** POST /auth/logout — el backend borra la cookie de sesión. */
   logout: () => api.post('/auth/logout'),
 
+  /** DELETE /auth/me — elimina la cuenta propia. Pide la contraseña como confirmación. */
+  deleteAccount: (password: string) =>
+    api.delete('/auth/me', { data: { password } }),
+
   forgotPassword: (email: string) =>
     api.post('/auth/forgot-password', { email }),
 

@@ -3,7 +3,7 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { dashboardApi, favoritesApi, feedbackApi, statsApi, supportApi } from '../api/client';
+import { authApi, dashboardApi, favoritesApi, feedbackApi, statsApi, supportApi } from '../api/client';
 import { AuthContext, type AuthContextType } from '../context/auth-context';
 import UserDashboard from './UserDashboard';
 
@@ -17,10 +17,10 @@ const PANEL = {
   translations_made: 4, favorite_words: 2, average_rating: 3.6, support_requests: 1,
 };
 
-function renderPanel({ isAdmin = false } = {}) {
+function renderPanel({ isAdmin = false, logout = vi.fn() } = {}) {
   const sesion = {
-    token: 't', user: USUARIA, role: 'Cliente', loading: false,
-    login: vi.fn(), logout: vi.fn(), isAdmin, isSupport: false,
+    user: USUARIA, role: 'Cliente', loading: false,
+    login: vi.fn(), logout, isAdmin, isSupport: false,
   } as unknown as AuthContextType;
   return render(
     <AuthContext.Provider value={sesion}>
@@ -28,6 +28,7 @@ function renderPanel({ isAdmin = false } = {}) {
         <Routes>
           <Route path="/dashboard" element={<UserDashboard />} />
           <Route path="/vocabulary" element={<p>Página de vocabulario</p>} />
+          <Route path="/" element={<p>Portada</p>} />
         </Routes>
       </MemoryRouter>
     </AuthContext.Provider>
@@ -314,5 +315,67 @@ describe('Panel del usuario · Valoraciones', () => {
     await userEvent.click(pestana(/Valoraciones/));
 
     expect(await screen.findByText('No se pudo cargar el historial de valoraciones')).toBeInTheDocument();
+  });
+});
+
+describe('Panel del usuario · Eliminar cuenta (HU-21)', () => {
+  async function abrirModal() {
+    await userEvent.click(await screen.findByRole('button', { name: 'Eliminar mi cuenta' }));
+    return screen.getByRole('dialog', { name: '⚠️ Eliminar tu cuenta' });
+  }
+
+  it('should ask for the password and the word ELIMINAR before deleting', async () => {
+    renderPanel();
+    const modal = await abrirModal();
+    const boton = within(modal).getByRole('button', { name: 'Eliminar mi cuenta' });
+
+    expect(boton).toBeDisabled();
+    await userEvent.type(screen.getByLabelText('Confirma tu contraseña *'), 'Password1!');
+    expect(boton).toBeDisabled();
+    await userEvent.type(screen.getByLabelText('Escribe ELIMINAR para confirmar *'), 'eliminar');
+    expect(boton).toBeEnabled();
+  });
+
+  it('should delete the account, close the session and go to the home page', async () => {
+    const eliminar = vi.spyOn(authApi, 'deleteAccount').mockResolvedValue({ data: {} } as never);
+    const logout = vi.fn();
+    renderPanel({ logout });
+    const modal = await abrirModal();
+
+    await userEvent.type(screen.getByLabelText('Confirma tu contraseña *'), 'Password1!');
+    await userEvent.type(screen.getByLabelText('Escribe ELIMINAR para confirmar *'), 'ELIMINAR');
+    await userEvent.click(within(modal).getByRole('button', { name: 'Eliminar mi cuenta' }));
+
+    expect(eliminar).toHaveBeenCalledWith('Password1!');
+    expect(logout).toHaveBeenCalled();
+    expect(await screen.findByText('Portada')).toBeInTheDocument();
+  });
+
+  it.each([
+    [{ response: { status: 401 } }, 'Contraseña incorrecta.'],
+    [{ response: { status: 409, data: { detail: 'Eres el único administrador: asigna otro antes de eliminar tu cuenta.' } } },
+      'Eres el único administrador: asigna otro antes de eliminar tu cuenta.'],
+    [new Error('red caída'), 'No se pudo eliminar la cuenta. Intenta de nuevo.'],
+  ])('should explain why the account was not deleted (%#)', async (falla, mensaje) => {
+    vi.spyOn(authApi, 'deleteAccount').mockRejectedValue(falla);
+    const logout = vi.fn();
+    renderPanel({ logout });
+    const modal = await abrirModal();
+
+    await userEvent.type(screen.getByLabelText('Confirma tu contraseña *'), 'Mala1!');
+    await userEvent.type(screen.getByLabelText('Escribe ELIMINAR para confirmar *'), 'ELIMINAR');
+    await userEvent.click(within(modal).getByRole('button', { name: 'Eliminar mi cuenta' }));
+
+    expect(await screen.findByText(mensaje)).toBeInTheDocument();
+    expect(logout).not.toHaveBeenCalled();
+  });
+
+  it('should close the window with Cancelar', async () => {
+    renderPanel();
+    await abrirModal();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+
+    expect(screen.queryByRole('dialog', { name: '⚠️ Eliminar tu cuenta' })).not.toBeInTheDocument();
   });
 });
