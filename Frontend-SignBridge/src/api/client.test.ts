@@ -49,6 +49,11 @@ describe('sesión en cookie', () => {
     await authApi.logout();
     expect(post).toHaveBeenCalledWith('/auth/logout');
   });
+
+  it('deleteAccount manda la contraseña en el cuerpo del DELETE', async () => {
+    await authApi.deleteAccount('Password1!');
+    expect(del).toHaveBeenCalledWith('/auth/me', { data: { password: 'Password1!' } });
+  });
 });
 
 describe('authApi', () => {

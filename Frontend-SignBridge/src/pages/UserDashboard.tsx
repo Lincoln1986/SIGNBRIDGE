@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { dashboardApi, feedbackApi, supportApi, favoritesApi, lastSession } from '../api/client';
+import { authApi, dashboardApi, feedbackApi, supportApi, favoritesApi, lastSession } from '../api/client';
 import type { UserDashboardRow, FeedbackItem, SupportTicket, FavoriteWord } from '../api/client';
 import { useAuth } from '../context/auth-context';
 import { StatCard, Card, Spinner, Alert, Badge, Btn } from '../components/UI';
@@ -90,6 +90,114 @@ function StarRating({
 // Overview tab
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Eliminar cuenta (HU-21)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const PALABRA_CONFIRMACION = 'ELIMINAR';
+
+function DeleteAccountModal({ onClose, onDeleted }: { onClose: () => void; onDeleted: () => void }) {
+  const [password, setPassword] = useState('');
+  const [confirmacion, setConfirmacion] = useState('');
+  const [enviando, setEnviando] = useState(false);
+  const [error, setError] = useState('');
+
+  const puedeEliminar = password.length > 0 && confirmacion.trim().toUpperCase() === PALABRA_CONFIRMACION;
+
+  const handleDelete = async () => {
+    if (!puedeEliminar) return;
+    setEnviando(true);
+    setError('');
+    try {
+      await authApi.deleteAccount(password);
+      onDeleted();
+    } catch (err) {
+      const respuesta = (err as { response?: { status?: number; data?: { detail?: unknown } } }).response;
+      const detalle = respuesta?.data?.detail;
+      if (respuesta?.status === 401) setError('Contraseña incorrecta.');
+      else if (typeof detalle === 'string') setError(detalle);   // 409 último admin, 429 bloqueo
+      else setError('No se pudo eliminar la cuenta. Intenta de nuevo.');
+    } finally {
+      setEnviando(false);
+    }
+  };
+
+  const campo: React.CSSProperties = {
+    padding: '10px 14px', border: '1.5px solid var(--gray-200)',
+    borderRadius: 'var(--radius-sm)', fontSize: '0.9rem',
+    fontFamily: 'var(--font-body)', outline: 'none',
+  };
+  const etiqueta: React.CSSProperties = { fontSize: '0.82rem', fontWeight: 600, color: 'var(--gray-600)' };
+
+  return (
+    <div
+      style={{
+        position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)',
+        display: 'flex', alignItems: 'center', justifyContent: 'center',
+        zIndex: 1000, padding: 24,
+      }}
+      onClick={e => { if (e.target === e.currentTarget && !enviando) onClose(); }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="titulo-eliminar-cuenta"
+        style={{
+          background: 'var(--white)', borderRadius: 'var(--radius)', padding: 32,
+          width: '100%', maxWidth: 440, boxShadow: '0 20px 60px rgba(0,0,0,0.25)',
+        }}
+      >
+        <h3 id="titulo-eliminar-cuenta" style={{
+          fontFamily: 'var(--font-display)', fontWeight: 800,
+          fontSize: '1.1rem', color: '#B3261E', marginBottom: 6,
+        }}>
+          ⚠️ Eliminar tu cuenta
+        </h3>
+        <p style={{ fontSize: '0.85rem', color: 'var(--gray-600)', lineHeight: 1.6, marginBottom: 20 }}>
+          Esta acción es <strong>permanente</strong>. No vas a poder volver a iniciar sesión con
+          esta cuenta ni ver tu historial de traducciones, favoritos o valoraciones.
+        </p>
+
+        {error && <div style={{ marginBottom: 14 }}><Alert type="error" message={error} /></div>}
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginBottom: 22 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <label htmlFor="eliminar-password" style={etiqueta}>Confirma tu contraseña *</label>
+            <input
+              id="eliminar-password"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={e => setPassword(e.target.value)}
+              placeholder="Tu contraseña actual"
+              style={campo}
+            />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <label htmlFor="eliminar-confirmacion" style={etiqueta}>
+              Escribe {PALABRA_CONFIRMACION} para confirmar *
+            </label>
+            <input
+              id="eliminar-confirmacion"
+              value={confirmacion}
+              onChange={e => setConfirmacion(e.target.value)}
+              placeholder={PALABRA_CONFIRMACION}
+              style={campo}
+            />
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+          <Btn variant="ghost" size="sm" onClick={onClose} disabled={enviando}>Cancelar</Btn>
+          <Btn variant="danger" size="sm" loading={enviando} disabled={!puedeEliminar} onClick={handleDelete}>
+            Eliminar mi cuenta
+          </Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function OverviewTab({
   data,
   loading,
@@ -99,8 +207,15 @@ function OverviewTab({
   loading: boolean;
   error: string;
 }) {
-  const { user } = useAuth();
+  const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const [mostrarEliminar, setMostrarEliminar] = useState(false);
+
+  const handleCuentaEliminada = () => {
+    setMostrarEliminar(false);
+    logout();
+    navigate('/');
+  };
 
   const quickActions = [
     { title: 'Ver vocabulario',      desc: 'Explora las senas disponibles en LSC', icon: '&#128218;', color: 'var(--violet)', to: '/vocabulary' },
@@ -258,6 +373,26 @@ function OverviewTab({
               ))}
             </div>
           </Card>
+
+          {/* Zona de peligro: eliminar cuenta (HU-21) */}
+          <Card style={{ marginTop: 28, border: '1.5px solid rgba(179,38,30,0.3)', background: 'rgba(179,38,30,0.04)' }}>
+            <h2 style={{
+              fontFamily: 'var(--font-display)', fontWeight: 700,
+              fontSize: '1rem', marginBottom: 8, color: '#B3261E',
+            }}>
+              Zona de peligro
+            </h2>
+            <p style={{ fontSize: '0.85rem', color: 'var(--gray-600)', marginBottom: 16, lineHeight: 1.5 }}>
+              Eliminar tu cuenta quita el acceso de forma permanente. Esta acción no se puede deshacer.
+            </p>
+            <Btn variant="danger" size="sm" onClick={() => setMostrarEliminar(true)}>
+              Eliminar mi cuenta
+            </Btn>
+          </Card>
+
+          {mostrarEliminar && (
+            <DeleteAccountModal onClose={() => setMostrarEliminar(false)} onDeleted={handleCuentaEliminada} />
+          )}
         </>
       )}
     </>

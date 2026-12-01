@@ -16,6 +16,7 @@ from app.models.user import User, Role
 from app.schemas.auth import (
     UserRegister, UserLogin, TokenResponse,
     ForgotPasswordRequest, ResetPasswordRequest, UserProfile,
+    DeleteAccountRequest,
 )
 from app.services.mail import send_reset_email, send_welcome_email
 
@@ -172,6 +173,70 @@ async def login(payload: UserLogin, request: Request, response: Response, db: Se
         role         = user.role.role_name,
         full_name    = full_name,
     )
+
+
+# ── Eliminar la cuenta propia (HU-21) ─────────────────────────────────────────
+
+ROLES_ADMIN = ("administrador", "admin")
+
+
+@router.delete("/me", status_code=200)
+async def delete_my_account(
+    payload: DeleteAccountRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Elimina la cuenta del usuario autenticado.
+
+    - Pide la contraseña actual como confirmación.
+    - Los intentos con contraseña equivocada cuentan en el mismo límite del
+      login (OWASP A07): con una sesión robada tampoco se puede adivinar la
+      contraseña por aquí.
+    - Borrado suave, como el resto del sistema: se marca `deleted_at` y
+      `is_active = False`. El login la rechaza de inmediato y sus datos dejan
+      de verse, pero las estadísticas globales no cambian.
+    - El último administrador activo no se puede eliminar: el sistema se
+      quedaría sin nadie que lo administre.
+    - Borra la cookie de sesión.
+    """
+    clave_correo = current_user.email.lower()
+    clave_ip = _ip_cliente(request)
+    _rechazar_si_bloqueado(clave_correo, clave_ip)
+
+    if not verify_password(payload.password, current_user.password_hash):
+        limite_por_correo.registrar_fallo(clave_correo)
+        limite_por_ip.registrar_fallo(clave_ip)
+        raise HTTPException(status_code=401, detail="Contraseña incorrecta")
+
+    if current_user.role.role_name.lower() in ROLES_ADMIN:
+        otros_admins = (
+            db.query(User)
+            .join(Role, User.id_role == Role.id_role)
+            .filter(
+                func.lower(Role.role_name).in_(ROLES_ADMIN),
+                User.id_user != current_user.id_user,
+                User.is_active.is_(True),
+                User.deleted_at.is_(None),
+            )
+            .count()
+        )
+        if otros_admins == 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Eres el único administrador: asigna otro antes de eliminar tu cuenta.",
+            )
+
+    from datetime import datetime, timezone
+
+    current_user.deleted_at = datetime.now(timezone.utc)
+    current_user.is_active = False
+    db.commit()
+
+    borrar_cookie_sesion(response)
+    return {"message": "Tu cuenta ha sido eliminada."}
 
 
 # ── Cerrar sesión ─────────────────────────────────────────────────────────────
