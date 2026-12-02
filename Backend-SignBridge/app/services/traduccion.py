@@ -23,6 +23,8 @@ import re
 import unicodedata
 import uuid
 from datetime import datetime
+from pathlib import Path
+from threading import Lock
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -44,19 +46,56 @@ from app.models.user import (
 
 logger = logging.getLogger(__name__)
 
-# ── Intentar importar MediaPipe (opcional en entornos sin GPU) ────────────────
+# ── MediaPipe Hand Landmarker (API de Tasks, MediaPipe 1.x) ──────────────────
+# MediaPipe 1.x ya no trae la API vieja (mp.solutions.hands) ni depende de
+# protobuf, que tenía un aviso de seguridad sin arreglo compatible con la
+# 0.10 (PYSEC-2026-1805, OWASP A06). La API nueva necesita el modelo de manos
+# en un archivo .task, que va en app/ml/ (lo publica Google en
+# storage.googleapis.com/mediapipe-models/hand_landmarker/).
+RUTA_MODELO_MANOS = Path(__file__).resolve().parents[1] / "ml" / "hand_landmarker.task"
+
 try:
     import mediapipe as mp  # type: ignore
+    from mediapipe.tasks.python import BaseOptions, vision  # type: ignore
 
-    _mp_hands = mp.solutions.hands
-    MEDIAPIPE_AVAILABLE = True
-    logger.info("MediaPipe disponible — detección de señas habilitada.")
-except ImportError:
+    MEDIAPIPE_AVAILABLE = RUTA_MODELO_MANOS.exists()
+    if MEDIAPIPE_AVAILABLE:
+        logger.info("MediaPipe disponible — detección de señas habilitada.")
+    else:
+        logger.warning("Falta el modelo de manos %s: no se pueden procesar frames.", RUTA_MODELO_MANOS)
+except (ImportError, OSError):  # OSError: falta una librería del sistema (libGL)
     MEDIAPIPE_AVAILABLE = False
-    logger.warning(
-        "MediaPipe no instalado. La detección de señas retornará "
-        "una respuesta simulada. Instale con: pip install mediapipe"
+    logger.warning("MediaPipe no se pudo importar: no se pueden procesar frames.")
+
+# El detector se crea una sola vez (cargar el modelo tarda) y se usa con un
+# candado: FastAPI atiende peticiones en varios hilos y el detector no está
+# hecho para usarse desde dos a la vez.
+_detector = None
+_candado_detector = Lock()
+
+
+def _crear_detector():
+    opciones = vision.HandLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(RUTA_MODELO_MANOS)),
+        running_mode=vision.RunningMode.IMAGE,
+        num_hands=1,
+        min_hand_detection_confidence=0.5,
     )
+    return vision.HandLandmarker.create_from_options(opciones)
+
+
+def _puntos_de_la_mano(frame_array: np.ndarray):
+    """Los 21 puntos (x, y, z) de la primera mano del frame, o None si no hay mano."""
+    global _detector
+    imagen = mp.Image(
+        image_format=mp.ImageFormat.SRGB,
+        data=np.ascontiguousarray(frame_array, dtype=np.uint8),
+    )
+    with _candado_detector:
+        if _detector is None:
+            _detector = _crear_detector()
+        resultado = _detector.detect(imagen)
+    return resultado.hand_landmarks[0] if resultado.hand_landmarks else None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -178,7 +217,7 @@ def detect_sign_from_frame(
     db: Session,
 ) -> Tuple[Optional[str], Optional[float]]:
     """
-    Intenta detectar una seña en el frame usando MediaPipe Hands.
+    Intenta detectar una seña en el frame usando MediaPipe Hand Landmarker.
 
     Retorna:
         (detected_sign, confidence) — ambos None si no se detecta nada.
@@ -194,14 +233,8 @@ def detect_sign_from_frame(
         return None, None
 
     try:
-        with _mp_hands.Hands(
-            static_image_mode=True,
-            max_num_hands=2,
-            min_detection_confidence=0.5,
-        ) as hands:
-            results = hands.process(frame_array)
-
-        if not results.multi_hand_landmarks:
+        mano = _puntos_de_la_mano(frame_array)
+        if mano is None:
             return None, None
 
         # ── Clasificación del abecedario dactilológico ───────────────────────
@@ -211,8 +244,6 @@ def detect_sign_from_frame(
         #
         # El reconocimiento de señas completas (con movimiento) necesita un
         # dataset etiquetado y está documentado como HU-28.
-        mano = results.multi_hand_landmarks[0].landmark
-
         letra, confianza = clasificar_letra(mano)
 
         if letra is None:
@@ -552,17 +583,10 @@ def medir_mano_en_frame(frame_array: np.ndarray) -> Optional[dict]:
         return None
 
     try:
-        with _mp_hands.Hands(
-            static_image_mode=True,
-            max_num_hands=1,
-            min_detection_confidence=0.5,
-        ) as hands:
-            results = hands.process(frame_array)
-
-        if not results.multi_hand_landmarks:
+        mano = _puntos_de_la_mano(frame_array)
+        if mano is None:
             return None
 
-        mano = results.multi_hand_landmarks[0].landmark
         letra, confianza = clasificar_letra(mano)
 
         return {
