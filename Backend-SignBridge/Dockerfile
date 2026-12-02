@@ -11,10 +11,12 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.24 /uv /uvx /bin/
 # Librerías del sistema que necesita MediaPipe para importarse.
 #   libgl1        → OpenGL, que usa OpenCV (dependencia de MediaPipe)
 #   libglib2.0-0  → GLib, requerida por el mismo OpenCV
+#   libegl1, libgles2 → EGL y OpenGL ES, que MediaPipe 1.x carga al crear
+#                   la imagen del frame (sin ellas: "libEGL.so.1: cannot open")
 # Sin ellas el import falla con "libGL.so.1" y la detección cae en silencio
 # al modo simulado.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+ && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libegl1 libgles2 \
  && rm -rf /var/lib/apt/lists/*
 
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
