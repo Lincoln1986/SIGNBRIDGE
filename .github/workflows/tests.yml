@@ -302,12 +302,9 @@ jobs:
         working-directory: Backend-SignBridge
         run: |
           uv sync --frozen
-          # 1 aviso ignorado, sin fix compatible con el stack actual:
-          #   protobuf → mediapipe 0.10.x declara protobuf<5; el fix requiere
-          #     migrar a mediapipe 1.x.
-          # (python-jose se reemplazó por PyJWT: ya no hacen falta los 6
-          #  ignores de ecdsa y pyasn1.)
-          uv run pip-audit --ignore-vuln PYSEC-2026-1805
+          # Sin avisos ignorados. El último (protobuf, PYSEC-2026-1805) se fue
+          # al migrar a mediapipe 1.x, que ya no depende de protobuf.
+          uv run pip-audit
 
   evidencia-individual:
     name: Evidencia individual
