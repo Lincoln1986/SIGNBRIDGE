@@ -2,7 +2,7 @@
 
 Autor: @Lincoln1986 · S5 (capa API)
 
-MediaPipe nunca se ejecuta de verdad: se reemplaza `_mp_hands` por un doble
+MediaPipe nunca se ejecuta de verdad: se reemplaza `_puntos_de_la_mano` por un doble
 que devuelve los 21 puntos de una mano armada a mano. Así se prueba NUESTRA
 lógica (reglas del abecedario, sesiones, diccionario) y no el modelo de visión.
 
@@ -142,36 +142,18 @@ def test_should_return_the_measurements_used_to_calibrate():
 
 # ─── services/traduccion.py con MediaPipe reemplazado por un doble ──────────
 
-def _mediapipe_falso(landmarks=None, error=None):
-    """Doble de `mp.solutions.hands`: devuelve la mano que le pasemos."""
-    class Hands:
-        def __init__(self, **_):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            return False
-
-        def process(self, _frame):
-            if error:
-                raise error
-            if landmarks is None:
-                return SimpleNamespace(multi_hand_landmarks=None)
-            return SimpleNamespace(
-                multi_hand_landmarks=[SimpleNamespace(landmark=landmarks)]
-            )
-
-    return SimpleNamespace(Hands=Hands)
-
-
 @pytest.fixture()
 def con_mediapipe(monkeypatch):
-    """Activa MediaPipe con el doble que se le indique."""
-    def _usar(**kwargs):
+    """Activa MediaPipe y reemplaza la detección de la mano por un doble:
+    devuelve los puntos que se le pasen (None = no hay mano) o lanza el error."""
+    def _usar(landmarks=None, error=None):
+        def _puntos(_frame):
+            if error:
+                raise error
+            return landmarks
+
         monkeypatch.setattr(traduccion, "MEDIAPIPE_AVAILABLE", True)
-        monkeypatch.setattr(traduccion, "_mp_hands", _mediapipe_falso(**kwargs))
+        monkeypatch.setattr(traduccion, "_puntos_de_la_mano", _puntos)
     return _usar
 
 

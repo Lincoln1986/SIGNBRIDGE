@@ -19,7 +19,7 @@ dependencies = [
     "bcrypt==4.0.1",
     "Pillow==13.0.0",
     "numpy==1.26.4",
-    "mediapipe==0.10.14",
+    "mediapipe==1.2.3",
     "alembic==1.15.2",
     "reportlab==4.5.1",
     "scikit-learn==1.9.1",

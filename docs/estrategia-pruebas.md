@@ -158,13 +158,11 @@ commit que lo corrigió.
 
 - **Frontend:** `pnpm audit` sin avisos (overrides de undici, follow-redirects,
   zod y minimatch en `pnpm-workspace.yaml`).
-- **Backend:** `pip-audit` sin avisos activos. Un solo ignore justificado:
+- **Backend:** `pip-audit` sin avisos y **sin ningún ignore**. El último
+  (`PYSEC-2026-1805`, protobuf) se quitó al migrar a mediapipe 1.x, que ya no
+  depende de protobuf.
 
-| ID | Paquete | Motivo |
-|---|---|---|
-| `PYSEC-2026-1805` | protobuf | mediapipe 0.10.x exige `protobuf<5`; el fix requiere migrar mediapipe |
-
-Cualquier `--ignore-vuln` nuevo debe documentarse aquí con su motivo.
+Si algún día hace falta un `--ignore-vuln`, se documenta aquí con su motivo.
 
 ---
 
@@ -177,4 +175,4 @@ Cualquier `--ignore-vuln` nuevo debe documentarse aquí con su motivo.
    por ser propensa a fallos intermitentes.
 3. Las funciones del frontend están en 75,5 %: son sobre todo manejadores de
    eventos de la cámara y del micrófono, que dependen de APIs del navegador.
-4. El ignore de protobuf caduca cuando se migre mediapipe: revisarlo cada sprint.
+4. Ya no hay avisos ignorados en `pip-audit` (protobuf se resolvió al migrar a mediapipe 1.x).
