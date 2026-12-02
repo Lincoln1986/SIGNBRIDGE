@@ -23,6 +23,8 @@ import re
 import unicodedata
 import uuid
 from datetime import datetime
+from pathlib import Path
+from threading import Lock
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -31,9 +33,12 @@ from PIL import Image
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.services.abecedario import clasificar_letra, describir_pose, medir_pose
+from app.services.abecedario import describir_pose, medir_pose
+# El modelo entrenado; si no se puede usar, recurre solo a las reglas geométricas.
+from app.services.abecedario_modelo import clasificar_letra
 from app.models.user import (
     LexicalUnit,
+    SignInput,
     SystemErrorLog,
     TranslationDetail,
     TranslationSession,
@@ -41,19 +46,56 @@ from app.models.user import (
 
 logger = logging.getLogger(__name__)
 
-# ── Intentar importar MediaPipe (opcional en entornos sin GPU) ────────────────
+# ── MediaPipe Hand Landmarker (API de Tasks, MediaPipe 1.x) ──────────────────
+# MediaPipe 1.x ya no trae la API vieja (mp.solutions.hands) ni depende de
+# protobuf, que tenía un aviso de seguridad sin arreglo compatible con la
+# 0.10 (PYSEC-2026-1805, OWASP A06). La API nueva necesita el modelo de manos
+# en un archivo .task, que va en app/ml/ (lo publica Google en
+# storage.googleapis.com/mediapipe-models/hand_landmarker/).
+RUTA_MODELO_MANOS = Path(__file__).resolve().parents[1] / "ml" / "hand_landmarker.task"
+
 try:
     import mediapipe as mp  # type: ignore
+    from mediapipe.tasks.python import BaseOptions, vision  # type: ignore
 
-    _mp_hands = mp.solutions.hands
-    MEDIAPIPE_AVAILABLE = True
-    logger.info("MediaPipe disponible — detección de señas habilitada.")
-except ImportError:
+    MEDIAPIPE_AVAILABLE = RUTA_MODELO_MANOS.exists()
+    if MEDIAPIPE_AVAILABLE:
+        logger.info("MediaPipe disponible — detección de señas habilitada.")
+    else:
+        logger.warning("Falta el modelo de manos %s: no se pueden procesar frames.", RUTA_MODELO_MANOS)
+except (ImportError, OSError):  # OSError: falta una librería del sistema (libGL)
     MEDIAPIPE_AVAILABLE = False
-    logger.warning(
-        "MediaPipe no instalado. La detección de señas retornará "
-        "una respuesta simulada. Instale con: pip install mediapipe"
+    logger.warning("MediaPipe no se pudo importar: no se pueden procesar frames.")
+
+# El detector se crea una sola vez (cargar el modelo tarda) y se usa con un
+# candado: FastAPI atiende peticiones en varios hilos y el detector no está
+# hecho para usarse desde dos a la vez.
+_detector = None
+_candado_detector = Lock()
+
+
+def _crear_detector():
+    opciones = vision.HandLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(RUTA_MODELO_MANOS)),
+        running_mode=vision.RunningMode.IMAGE,
+        num_hands=1,
+        min_hand_detection_confidence=0.5,
     )
+    return vision.HandLandmarker.create_from_options(opciones)
+
+
+def _puntos_de_la_mano(frame_array: np.ndarray):
+    """Los 21 puntos (x, y, z) de la primera mano del frame, o None si no hay mano."""
+    global _detector
+    imagen = mp.Image(
+        image_format=mp.ImageFormat.SRGB,
+        data=np.ascontiguousarray(frame_array, dtype=np.uint8),
+    )
+    with _candado_detector:
+        if _detector is None:
+            _detector = _crear_detector()
+        resultado = _detector.detect(imagen)
+    return resultado.hand_landmarks[0] if resultado.hand_landmarks else None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -175,7 +217,7 @@ def detect_sign_from_frame(
     db: Session,
 ) -> Tuple[Optional[str], Optional[float]]:
     """
-    Intenta detectar una seña en el frame usando MediaPipe Hands.
+    Intenta detectar una seña en el frame usando MediaPipe Hand Landmarker.
 
     Retorna:
         (detected_sign, confidence) — ambos None si no se detecta nada.
@@ -191,26 +233,17 @@ def detect_sign_from_frame(
         return None, None
 
     try:
-        with _mp_hands.Hands(
-            static_image_mode=True,
-            max_num_hands=2,
-            min_detection_confidence=0.5,
-        ) as hands:
-            results = hands.process(frame_array)
-
-        if not results.multi_hand_landmarks:
+        mano = _puntos_de_la_mano(frame_array)
+        if mano is None:
             return None, None
 
         # ── Clasificación del abecedario dactilológico ───────────────────────
-        # Se usan reglas geométricas sobre los 21 puntos de la mano en lugar de
-        # un modelo entrenado. Las letras son poses estáticas que se distinguen
-        # por qué dedos están extendidos, así que no hacen falta datos de
-        # entrenamiento. Ver app/services/abecedario.py.
+        # Un SVM entrenado con el dataset LSC70 clasifica los 21 puntos de la
+        # mano (app/services/abecedario_modelo.py). Si el modelo no se puede
+        # usar, se recurre a las reglas geométricas de app/services/abecedario.py.
         #
         # El reconocimiento de señas completas (con movimiento) necesita un
         # dataset etiquetado y está documentado como HU-28.
-        mano = results.multi_hand_landmarks[0].landmark
-
         letra, confianza = clasificar_letra(mano)
 
         if letra is None:
@@ -362,6 +395,97 @@ def translate_text_to_lsc(
     return signs, untranslated
 
 
+def record_sign_input(db: Session, id_session: str, texto: str) -> bool:
+    """Guarda en SignInput la palabra/frase que el usuario terminó de deletrear.
+
+    La tabla existía en el modelo (igual que TranslationDetail antes) pero
+    nunca se escribía. Esto es lo que hace que el historial muestre "vida"
+    como una sola traducción en vez de una fila por cada letra (V, I, D, A):
+    las letras se siguen guardando en TranslationDetail para las estadísticas
+    de uso del abecedario, pero lo que se le muestra al usuario en su
+    historial es la palabra completa de acá.
+
+    Nunca lanza excepción: una falla acá no puede tumbarle la traducción al
+    usuario, igual que record_translation_details.
+    """
+    texto = texto.strip()
+    if not texto:
+        return False
+    try:
+        sesion = (
+            db.query(TranslationSession)
+            .filter(TranslationSession.id_session == id_session)
+            .first()
+        )
+        if sesion is None:
+            return False
+
+        db.add(
+            SignInput(
+                id_sign_input  = str(uuid.uuid4()),
+                id_session     = id_session,
+                generated_text = texto,
+            )
+        )
+        db.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.warning("No se pudo registrar la palabra deletreada '%s': %s", texto, exc)
+        _log_system_error(db, "SignInput", "services.traduccion.record_sign_input", str(exc))
+        return False
+
+
+def record_frame_detail(db: Session, id_session: str, letra: str) -> None:
+    """Registra en TranslationDetail la letra detectada en H03 (seña → texto).
+
+    A diferencia de H08/H16, acá llegan muchos frames por segundo con la
+    misma letra mientras el usuario mantiene la pose (CAPTURE_INTERVAL_MS en
+    el frontend). Si se guardara cada frame, una sola letra sostenida 2
+    segundos generaría 5 registros y las estadísticas de "palabras más
+    usadas" quedarían infladas. Por eso solo se guarda cuando la letra es
+    distinta a la última registrada en esta sesión.
+
+    Nunca lanza excepción: igual que record_translation_details, una falla
+    acá no puede tumbarle la traducción al usuario.
+    """
+    try:
+        unidad = (
+            db.query(LexicalUnit)
+            .filter(
+                func.upper(LexicalUnit.text) == letra.upper(),
+                LexicalUnit.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if unidad is None:
+            return
+
+        ultimo_detalle = (
+            db.query(TranslationDetail)
+            .filter(TranslationDetail.id_session == id_session)
+            .order_by(TranslationDetail.order.desc())
+            .first()
+        )
+        if ultimo_detalle and ultimo_detalle.id_lexicalunit == unidad.id_lexicalunit:
+            return  # misma letra que el frame anterior — no duplicar
+
+        siguiente_orden = (ultimo_detalle.order + 1) if ultimo_detalle else 1
+        db.add(
+            TranslationDetail(
+                id_detail      = str(uuid.uuid4()),
+                id_session     = id_session,
+                id_lexicalunit = unidad.id_lexicalunit,
+                order          = siguiente_orden,
+            )
+        )
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.warning("No se pudo registrar el detalle de la letra '%s': %s", letra, exc)
+        _log_system_error(db, "TranslationDetail", "services.traduccion.record_frame_detail", str(exc))
+
+
 def record_translation_details(
     db: Session,
     id_session: str,
@@ -459,17 +583,10 @@ def medir_mano_en_frame(frame_array: np.ndarray) -> Optional[dict]:
         return None
 
     try:
-        with _mp_hands.Hands(
-            static_image_mode=True,
-            max_num_hands=1,
-            min_detection_confidence=0.5,
-        ) as hands:
-            results = hands.process(frame_array)
-
-        if not results.multi_hand_landmarks:
+        mano = _puntos_de_la_mano(frame_array)
+        if mano is None:
             return None
 
-        mano = results.multi_hand_landmarks[0].landmark
         letra, confianza = clasificar_letra(mano)
 
         return {

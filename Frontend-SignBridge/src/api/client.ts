@@ -1,19 +1,19 @@
 import axios from 'axios';
+import { olvidarSesion } from './sesion';
 
 // URL del backend: se toma de VITE_API_URL (Frontend-SignBridge/.env) y, si no
 // está definida, se usa la del entorno local. Antes estaba fija en el código y
 // la variable de .env.example no tenía ningún efecto.
 export const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
+// La sesión viaja en una cookie HttpOnly que pone el backend al iniciar
+// sesión (OWASP A02). El JavaScript de la página no la puede leer, así que un
+// script inyectado (XSS) no se puede robar el token. withCredentials hace que
+// el navegador mande esa cookie en cada petición a la API.
 const api = axios.create({
   baseURL: API_URL,
   headers: { 'Content-Type': 'application/json' },
-});
-
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem('token');
-  if (token) config.headers.Authorization = `Bearer ${token}`;
-  return config;
+  withCredentials: true,
 });
 
 api.interceptors.response.use(
@@ -23,7 +23,7 @@ api.interceptors.response.use(
     // error; recargar aquí lo tacha. Los demás 401 siguen cerrando la sesión.
     const enLogin = error.config?.url === '/auth/login';
     if (error.response?.status === 401 && !enLogin) {
-      localStorage.clear();
+      olvidarSesion();
       window.location.href = '/';
     }
     return Promise.reject(error);
@@ -112,6 +112,7 @@ export interface LexicalUnitAdmin {
 // ── Translation Types ──────────────────────────────────────────────────────
 
 export interface SignToTextResponse {
+  id_session?: string | null;   // guardarlo y reenviarlo en el siguiente frame
   detected_sign?: string | null;
   confidence?: number | null;
   message?: string;
@@ -222,6 +223,13 @@ export const authApi = {
 
   me: () => api.get<UserProfile>('/auth/me'),
 
+  /** POST /auth/logout — el backend borra la cookie de sesión. */
+  logout: () => api.post('/auth/logout'),
+
+  /** DELETE /auth/me — elimina la cuenta propia. Pide la contraseña como confirmación. */
+  deleteAccount: (password: string) =>
+    api.delete('/auth/me', { data: { password } }),
+
   forgotPassword: (email: string) =>
     api.post('/auth/forgot-password', { email }),
 
@@ -253,6 +261,19 @@ export const dashboardApi = {
     api.patch<LexicalUnitAdmin>(`/dashboard/lexical-units/${id}/video`, { video_url }),
   deleteLexicalUnit: (id: string) =>
     api.delete(`/dashboard/lexical-units/${id}`),
+
+  /**
+   * POST /dashboard/lexical-units/:id/video-file — sube un video (MP4, WebM o
+   * MOV, hasta 100 MB) al servidor. Sin Content-Type a mano: con un FormData
+   * axios arma solo el multipart con su boundary.
+   */
+  uploadLexicalUnitVideo: (id: string, file: File) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    return api.post<LexicalUnitAdmin>(`/dashboard/lexical-units/${id}/video-file`, formData, {
+      headers: { 'Content-Type': undefined },
+    });
+  },
 };
 
 // ── Admin users CRUD ───────────────────────────────────────────────────────
@@ -290,12 +311,23 @@ export const translationApi = {
   /**
    * POST /api/traduccion/frame — detecta seña desde frame base64.
    * Campo del backend: "frame_base64" (no "frame").
-   * FrameResponse NO devuelve id_session — SignToText no puede vincular feedback.
+   * Devuelve id_session — guardarlo y reenviarlo en los siguientes frames.
    */
   signToText: (frame_base64: string, session_id?: string) =>
     api.post<SignToTextResponse>('/api/traduccion/frame', {
       frame_base64,
       ...(session_id ? { session_id } : {}),
+    }),
+
+  /**
+   * POST /api/traduccion/frame/palabra — guarda la palabra/frase deletreada
+   * completa (ej. "vida") en el historial de esa sesión, en vez de que quede
+   * una fila por cada letra. Llamar al terminar de deletrear (parar o limpiar).
+   */
+  confirmarPalabra: (session_id: string, texto: string) =>
+    api.post<{ guardado: boolean; texto: string }>('/api/traduccion/frame/palabra', {
+      session_id,
+      texto,
     }),
 
   /**
@@ -460,6 +492,7 @@ export interface HistorySession {
   date_time?: string | null;
   translation_type?: string | null;
   signs: HistorySign[];
+  generated_text?: string | null;  // palabra/frase deletreada completa (seña → texto), si se confirmó
 }
 
 /** Las traducciones de un día, agrupadas por el backend */
@@ -537,7 +570,18 @@ export const statsApi = {
   /** GET /stats/mias/canales — cómo traducís: texto, voz o seña */
   misCanales: () => api.get<TranslationTypeRow[]>('/stats/mias/canales'),
   /** GET /stats/mias/historial — tus traducciones agrupadas por día */
-  miHistorial: (dias = 30) => api.get<HistoryDay[]>(`/stats/mias/historial?dias=${dias}`),
+  miHistorial: (dias = 30, q?: string) =>
+    api.get<HistoryDay[]>(`/stats/mias/historial?dias=${dias}${q ? `&q=${encodeURIComponent(q)}` : ''}`),
+
+  /** GET /stats/mias/historial/pdf — descarga el historial (con el mismo filtro) como PDF */
+  exportarHistorialPDF: (dias = 30, q?: string) =>
+    api.get(`/stats/mias/historial/pdf?dias=${dias}${q ? `&q=${encodeURIComponent(q)}` : ''}`, {
+      responseType: 'blob',
+    }),
+
+  /** DELETE /stats/mias/historial/{id_session} — quita una traducción de tu historial */
+  eliminarDeHistorial: (id_session: string) =>
+    api.delete<void>(`/stats/mias/historial/${id_session}`),
 
   /** GET /stats/globales/palabras — ranking global de señas más usadas (Admin) */
   palabrasGlobales: (limite = 10) =>

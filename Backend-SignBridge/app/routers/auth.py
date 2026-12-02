@@ -1,22 +1,55 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 import uuid
 
+from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.limite_intentos import LimiteIntentos
 from app.core.security import (
     hash_password, verify_password,
     create_access_token, create_reset_token,
     decode_token, get_current_user,
+    poner_cookie_sesion, borrar_cookie_sesion,
 )
 from app.models.user import User, Role
 from app.schemas.auth import (
     UserRegister, UserLogin, TokenResponse,
     ForgotPasswordRequest, ResetPasswordRequest, UserProfile,
+    DeleteAccountRequest,
 )
 from app.services.mail import send_reset_email, send_welcome_email
 
 router = APIRouter(prefix="/auth", tags=["Autenticación"])
+
+_settings = get_settings()
+_ventana = _settings.LOGIN_BLOQUEO_MINUTOS * 60
+limite_por_correo = LimiteIntentos(_settings.LOGIN_MAX_INTENTOS_CORREO, _ventana)
+limite_por_ip = LimiteIntentos(_settings.LOGIN_MAX_INTENTOS_IP, _ventana)
+
+
+def _ip_cliente(request: Request) -> str:
+    return request.client.host if request.client else "desconocida"
+
+
+def _rechazar_si_bloqueado(clave_correo: str, clave_ip: str) -> None:
+    """429 Too Many Requests si el correo o la IP pasaron el límite.
+
+    Se revisa ANTES de comprobar la contraseña: mientras dure el bloqueo,
+    ni siquiera la contraseña correcta entra. Si no, el bloqueo no frenaría
+    la fuerza bruta (el atacante sabría cuál acertó por la respuesta).
+    """
+    espera = max(
+        limite_por_correo.segundos_bloqueado(clave_correo),
+        limite_por_ip.segundos_bloqueado(clave_ip),
+    )
+    if espera:
+        minutos = max(1, -(-espera // 60))  # redondeo hacia arriba
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Demasiados intentos fallidos. Intenta de nuevo en {minutos} minuto(s).",
+            headers={"Retry-After": str(espera)},
+        )
 
 
 # ── Registro ──────────────────────────────────────────────────────────────────
@@ -76,7 +109,11 @@ async def register(payload: UserRegister, db: Session = Depends(get_db)):
 # ── Login ─────────────────────────────────────────────────────────────────────
 
 @router.post("/login", response_model=TokenResponse)
-async def login(payload: UserLogin, db: Session = Depends(get_db)):
+async def login(payload: UserLogin, request: Request, response: Response, db: Session = Depends(get_db)):
+    clave_correo = payload.email.lower()
+    clave_ip = _ip_cliente(request)
+    _rechazar_si_bloqueado(clave_correo, clave_ip)
+
     user = db.query(User).filter(
         func.lower(User.email) == payload.email.lower(),
         User.deleted_at.is_(None),
@@ -93,6 +130,10 @@ async def login(payload: UserLogin, db: Session = Depends(get_db)):
                 access_type = "failed_attempt",
             ))
             db.commit()
+        # Se cuenta aunque el correo no exista: así el 429 no delata cuáles
+        # correos están registrados.
+        limite_por_correo.registrar_fallo(clave_correo)
+        limite_por_ip.registrar_fallo(clave_ip)
         raise HTTPException(status_code=401, detail="Credenciales incorrectas")
 
     # Cuenta desactivada por un administrador
@@ -108,6 +149,9 @@ async def login(payload: UserLogin, db: Session = Depends(get_db)):
             detail="Tu cuenta ha sido desactivada. Contacta al administrador.",
         )
 
+    # Contraseña correcta: el contador de ese correo vuelve a cero.
+    limite_por_correo.limpiar(clave_correo)
+
     # Log de acceso exitoso
     db.add(AccessLog(
         id_log      = str(uuid.uuid4()),
@@ -119,12 +163,90 @@ async def login(payload: UserLogin, db: Session = Depends(get_db)):
     token = create_access_token({"sub": user.id_user})
     full_name = f"{user.first_name} {user.last_name}"
 
+    # La aplicación web usa la cookie HttpOnly y no guarda el token en el
+    # navegador. El token también va en el cuerpo para Postman y otros clientes.
+    poner_cookie_sesion(response, token)
+
     return TokenResponse(
         access_token = token,
         user_id      = user.id_user,
         role         = user.role.role_name,
         full_name    = full_name,
     )
+
+
+# ── Eliminar la cuenta propia (HU-21) ─────────────────────────────────────────
+
+ROLES_ADMIN = ("administrador", "admin")
+
+
+@router.delete("/me", status_code=200)
+async def delete_my_account(
+    payload: DeleteAccountRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Elimina la cuenta del usuario autenticado.
+
+    - Pide la contraseña actual como confirmación.
+    - Los intentos con contraseña equivocada cuentan en el mismo límite del
+      login (OWASP A07): con una sesión robada tampoco se puede adivinar la
+      contraseña por aquí.
+    - Borrado suave, como el resto del sistema: se marca `deleted_at` y
+      `is_active = False`. El login la rechaza de inmediato y sus datos dejan
+      de verse, pero las estadísticas globales no cambian.
+    - El último administrador activo no se puede eliminar: el sistema se
+      quedaría sin nadie que lo administre.
+    - Borra la cookie de sesión.
+    """
+    clave_correo = current_user.email.lower()
+    clave_ip = _ip_cliente(request)
+    _rechazar_si_bloqueado(clave_correo, clave_ip)
+
+    if not verify_password(payload.password, current_user.password_hash):
+        limite_por_correo.registrar_fallo(clave_correo)
+        limite_por_ip.registrar_fallo(clave_ip)
+        raise HTTPException(status_code=401, detail="Contraseña incorrecta")
+
+    if current_user.role.role_name.lower() in ROLES_ADMIN:
+        otros_admins = (
+            db.query(User)
+            .join(Role, User.id_role == Role.id_role)
+            .filter(
+                func.lower(Role.role_name).in_(ROLES_ADMIN),
+                User.id_user != current_user.id_user,
+                User.is_active.is_(True),
+                User.deleted_at.is_(None),
+            )
+            .count()
+        )
+        if otros_admins == 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Eres el único administrador: asigna otro antes de eliminar tu cuenta.",
+            )
+
+    from datetime import datetime, timezone
+
+    current_user.deleted_at = datetime.now(timezone.utc)
+    current_user.is_active = False
+    db.commit()
+
+    borrar_cookie_sesion(response)
+    return {"message": "Tu cuenta ha sido eliminada."}
+
+
+# ── Cerrar sesión ─────────────────────────────────────────────────────────────
+
+@router.post("/logout", status_code=200)
+async def logout(response: Response):
+    """Borra la cookie de sesión. No pide estar autenticado: cerrar una sesión
+    que ya venció tiene que funcionar igual."""
+    borrar_cookie_sesion(response)
+    return {"message": "Sesión cerrada"}
 
 
 # ── Perfil del usuario autenticado ────────────────────────────────────────────

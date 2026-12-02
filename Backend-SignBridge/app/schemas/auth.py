@@ -1,5 +1,5 @@
 # app/schemas/auth.py
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional
 from datetime import datetime
 from urllib.parse import urlparse
@@ -121,6 +121,12 @@ class UserProfile(BaseModel):
 
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
+
+
+class DeleteAccountRequest(BaseModel):
+    """Eliminar la cuenta propia pide la contraseña: con la sesión abierta en
+    un equipo compartido, otra persona no puede borrarla de un clic."""
+    password: str = Field(..., min_length=1, max_length=128)
 
 
 class ResetPasswordRequest(BaseModel):

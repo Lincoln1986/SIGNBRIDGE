@@ -15,8 +15,6 @@ olvide.
 | # | Prioridad | Deuda | Por qué importa | Qué se haría |
 |---|---|---|---|---|
 | 1 | 🔴 | **Reconocimiento real de señas** (HU-03 y HU-25): si MediaPipe no carga, la seña a texto cae al modo simulado | Es una de las funciones principales del producto | Verificar MediaPipe dentro de la imagen de Docker y probar con video real; dataset para señas completas (HU-28) |
-| 2 | 🔴 | **protobuf con aviso de seguridad ignorado** (`PYSEC-2026-1805`) | `mediapipe 0.10` exige `protobuf<5`; el arreglo está en versiones que no son compatibles | Migrar a `mediapipe 1.x` y quitar el `--ignore-vuln` del CI |
-| 3 | 🔴 | **Token de sesión en `localStorage`** | Si alguna vez se cuela un script malicioso (XSS), puede leer el token | Cookie `HttpOnly` + `SameSite` emitida por el backend |
 | 4 | 🟠 | **Mensajería en tiempo real** (`routers/messages.py`, WebSocket) con 28 % de cobertura | Es el archivo menos probado del backend | Pruebas con el cliente WebSocket de TestClient |
 | 5 | 🟠 | **Estadísticas** (`routers/stats.py`) con 32 % de cobertura | Los reportes del admin (HU-23) dependen de consultas largas sin pruebas | Pruebas con datos sembrados y comparación de totales |
 | 6 | 🟠 | **Funciones del frontend al 75 %** | Son sobre todo manejadores de cámara y micrófono, que dependen del navegador | Dobles de `getUserMedia` y `SpeechRecognition` más completos |
@@ -34,6 +32,10 @@ olvide.
 | Scripts SQL manuales con `psql` | Solo migraciones de Alembic; la base se crea al arrancar | #57 |
 | Voto repetido por palabra inflaba el promedio | Voto único en la API + índice único en Alembic | #45 |
 | `python-jose` con vulnerabilidades | Migración a `PyJWT` | #20 |
+| `protobuf` con aviso ignorado (`PYSEC-2026-1805`) | MediaPipe 1.x (API de Tasks), que no depende de protobuf; `pip-audit` sin ignores | rama `feature/mediapipe-1x` |
+| Token de sesión en `localStorage` (XSS) | Cookie `HttpOnly` + `SameSite=Lax` emitida por el backend | #82 |
+| Login sin límite de intentos (fuerza bruta) | 5 fallos por correo y 20 por IP bloquean 15 minutos | #78 |
+| Sin cabeceras de seguridad y Swagger abierto | CSP, `X-Frame-Options`, `nosniff` en nginx y en la API; `/docs` apagado en Docker | #80 |
 | `.env` con claves en el repo | Borrado, `.gitignore` y cambio de claves | #23, #42 |
 | Sin lint en el CI | Job *Code Quality* (ESLint, `pnpm build`, ruff) | #54 |
 | Contenedores como root y Python 3.11 | Python 3.12, usuarios sin privilegios, build de Vite | #64 |

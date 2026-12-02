@@ -3,13 +3,14 @@ minimumReleaseAgeExclude:
 
 # Versiones parcheadas de dependencias transitivas que reporta `pnpm audit`.
 # Ninguna se usa directamente: llegan por jsdom (undici), axios
-# (follow-redirects) y ESLint (zod, minimatch). Quitar cada línea cuando la
+# (follow-redirects) y ESLint (zod, minimatch, cross-spawn). Quitar cada línea cuando la
 # librería que la trae ya incluya la versión segura.
 overrides:
   undici: 8.12.3            # GHSA-55wc-3pg8-jfw6 y otras 7 (DoS, TLS, caché)
   follow-redirects: 1.16.2  # cabeceras sensibles en redirecciones (axios)
   zod: 4.6.7                # agotamiento de memoria al validar
-  minimatch: 11.0.3         # GHSA-g3hv-75wg-m249 (DoS por globparts)
+  minimatch: 11.0.10        # GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4 y GHSA-hqmv-qgp3-jx75 (DoS)
+  cross-spawn: 7.1.2        # inyección de comandos en Windows (crítico)
 
 # Avisos ignorados con justificación (se revisan en cada sprint).
 # GHSA-fc5q-39xc-vjpf · picomatch <=4.0.7 (ReDoS con extglobs): todavía no hay

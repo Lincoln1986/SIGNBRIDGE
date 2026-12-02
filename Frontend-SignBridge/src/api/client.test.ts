@@ -1,3 +1,4 @@
+import axios from 'axios';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Se mockea axios antes de importar el cliente: cada llamada queda registrada
@@ -26,7 +27,9 @@ import api, {
   supportApi,
   translationApi,
 } from './client';
-import { historyApi } from './history';
+
+// Se guarda antes de que beforeEach limpie los mocks.
+const opcionesAxios = vi.mocked(axios.create).mock.calls[0]?.[0];
 
 const get = vi.mocked(api.get);
 const post = vi.mocked(api.post);
@@ -35,6 +38,22 @@ const del = vi.mocked(api.delete);
 
 beforeEach(() => {
   vi.clearAllMocks();
+});
+
+describe('sesión en cookie', () => {
+  it('el cliente manda la cookie de sesión en cada petición', () => {
+    expect(opcionesAxios).toEqual(expect.objectContaining({ withCredentials: true }));
+  });
+
+  it('logout pide al backend borrar la cookie', async () => {
+    await authApi.logout();
+    expect(post).toHaveBeenCalledWith('/auth/logout');
+  });
+
+  it('deleteAccount manda la contraseña en el cuerpo del DELETE', async () => {
+    await authApi.deleteAccount('Password1!');
+    expect(del).toHaveBeenCalledWith('/auth/me', { data: { password: 'Password1!' } });
+  });
 });
 
 describe('authApi', () => {
@@ -89,6 +108,15 @@ describe('dashboardApi', () => {
     expect(patch).toHaveBeenCalledWith('/dashboard/lexical-units/id-1/video', { video_url: 'v.mp4' });
     await dashboardApi.deleteLexicalUnit('id-1');
     expect(del).toHaveBeenCalledWith('/dashboard/lexical-units/id-1');
+  });
+
+  it('uploadLexicalUnitVideo manda el archivo como multipart', async () => {
+    const video = new File(['mp4'], 'hola.mp4', { type: 'video/mp4' });
+    await dashboardApi.uploadLexicalUnitVideo('id-1', video);
+    const [ruta, cuerpo, opciones] = post.mock.calls[0];
+    expect(ruta).toBe('/dashboard/lexical-units/id-1/video-file');
+    expect((cuerpo as FormData).get('file')).toBe(video);
+    expect(opciones).toEqual({ headers: { 'Content-Type': undefined } });
   });
 });
 
@@ -232,12 +260,29 @@ describe('notificationsApi', () => {
   });
 });
 
-describe('historyApi', () => {
-  it('list y goalProgress', async () => {
-    await historyApi.list();
-    expect(get).toHaveBeenCalledWith('/dashboard/history');
-    await historyApi.goalProgress();
-    expect(get).toHaveBeenCalledWith('/dashboard/goal-progress');
+describe('historial (statsApi)', () => {
+  it('miHistorial agrega la búsqueda codificada solo si viene', async () => {
+    await statsApi.miHistorial(30, 'buenas noches');
+    expect(get).toHaveBeenCalledWith('/stats/mias/historial?dias=30&q=buenas%20noches');
+    await statsApi.miHistorial(30);
+    expect(get).toHaveBeenCalledWith('/stats/mias/historial?dias=30');
+  });
+
+  it('exportarHistorialPDF pide un blob', async () => {
+    await statsApi.exportarHistorialPDF(7, 'hola');
+    expect(get).toHaveBeenCalledWith('/stats/mias/historial/pdf?dias=7&q=hola', { responseType: 'blob' });
+    await statsApi.exportarHistorialPDF();
+    expect(get).toHaveBeenCalledWith('/stats/mias/historial/pdf?dias=30', { responseType: 'blob' });
+  });
+
+  it('eliminarDeHistorial borra por id de sesión', async () => {
+    await statsApi.eliminarDeHistorial('s1');
+    expect(del).toHaveBeenCalledWith('/stats/mias/historial/s1');
+  });
+
+  it('confirmarPalabra guarda la palabra deletreada', async () => {
+    await translationApi.confirmarPalabra('s1', 'vida');
+    expect(post).toHaveBeenCalledWith('/api/traduccion/frame/palabra', { session_id: 's1', texto: 'vida' });
   });
 });
 

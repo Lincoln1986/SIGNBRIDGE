@@ -3,8 +3,7 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { dashboardApi, favoritesApi, feedbackApi, supportApi } from '../api/client';
-import { historyApi } from '../api/history';
+import { authApi, dashboardApi, favoritesApi, feedbackApi, statsApi, supportApi } from '../api/client';
 import { AuthContext, type AuthContextType } from '../context/auth-context';
 import UserDashboard from './UserDashboard';
 
@@ -18,10 +17,10 @@ const PANEL = {
   translations_made: 4, favorite_words: 2, average_rating: 3.6, support_requests: 1,
 };
 
-function renderPanel({ isAdmin = false } = {}) {
+function renderPanel({ isAdmin = false, logout = vi.fn() } = {}) {
   const sesion = {
-    token: 't', user: USUARIA, role: 'Cliente', loading: false,
-    login: vi.fn(), logout: vi.fn(), isAdmin, isSupport: false,
+    user: USUARIA, role: 'Cliente', loading: false,
+    login: vi.fn(), logout, isAdmin, isSupport: false,
   } as unknown as AuthContextType;
   return render(
     <AuthContext.Provider value={sesion}>
@@ -29,6 +28,7 @@ function renderPanel({ isAdmin = false } = {}) {
         <Routes>
           <Route path="/dashboard" element={<UserDashboard />} />
           <Route path="/vocabulary" element={<p>Página de vocabulario</p>} />
+          <Route path="/" element={<p>Portada</p>} />
         </Routes>
       </MemoryRouter>
     </AuthContext.Provider>
@@ -41,10 +41,11 @@ beforeEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
   vi.spyOn(dashboardApi, 'user').mockResolvedValue({ data: PANEL } as never);
-  vi.spyOn(historyApi, 'goalProgress').mockResolvedValue(
-    { data: { translations_made: 4, goal: 10, streak: 2, last_goal_date: null } } as never
-  );
-  vi.spyOn(historyApi, 'list').mockResolvedValue({ data: [] } as never);
+  vi.spyOn(statsApi, 'miProgreso').mockResolvedValue({
+    data: { meta: 10, total_traducciones: 14, en_ciclo_actual: 4, metas_completadas: 1,
+            historial: [{ numero: 1, fecha: '2026-11-20T10:00:00Z' }] },
+  } as never);
+  vi.spyOn(statsApi, 'miHistorial').mockResolvedValue({ data: [] } as never);
   vi.spyOn(favoritesApi, 'list').mockResolvedValue({ data: [] } as never);
   vi.spyOn(supportApi, 'list').mockResolvedValue({ data: [] } as never);
   vi.spyOn(feedbackApi, 'list').mockResolvedValue({ data: [] } as never);
@@ -66,17 +67,17 @@ describe('Panel del usuario · Mi panel', () => {
     renderPanel();
 
     expect(await screen.findByText('4 / 10')).toBeInTheDocument();
-    expect(screen.getByText('Te faltan 6 traducciones para tu próxima meta')).toBeInTheDocument();
-    expect(screen.getByText('Racha: 2')).toBeInTheDocument();
+    expect(screen.getByText('Te faltan 6 traducciones para la próxima meta')).toBeInTheDocument();
+    expect(screen.getByText('🔥 1 meta cumplida')).toBeInTheDocument();
   });
 
-  it('should fall back to the dashboard numbers when the goal endpoint fails', async () => {
-    vi.spyOn(historyApi, 'goalProgress').mockRejectedValue(new Error('404'));
-    vi.spyOn(dashboardApi, 'user').mockResolvedValue({ data: { ...PANEL, translations_made: 12 } } as never);
+  it('should hide the goal card when the progress endpoint fails', async () => {
+    vi.spyOn(statsApi, 'miProgreso').mockRejectedValue(new Error('500'));
 
     renderPanel();
 
-    expect(await screen.findByText('🎉 ¡Meta alcanzada! Sigue así.')).toBeInTheDocument();
+    expect(await screen.findByText('Traducciones realizadas')).toBeInTheDocument();
+    expect(screen.queryByText('Progreso de traducciones')).not.toBeInTheDocument();
   });
 
   it('should show an error when the panel cannot be loaded', async () => {
@@ -155,21 +156,25 @@ describe('Panel del usuario · Favoritos', () => {
 
 describe('Panel del usuario · Historial', () => {
   it('should group the translations by day', async () => {
-    vi.spyOn(historyApi, 'list').mockResolvedValue({
-      data: [
-        { id_session: 's1', date_time: '2026-11-10T15:00:00Z', translation_type: 'voz', status: 'active', signs_count: 1, original_text: 'hola' },
-        { id_session: 's2', date_time: '2026-11-10T16:00:00Z', translation_type: 'texto', status: 'active', signs_count: 3 },
-      ],
+    vi.spyOn(statsApi, 'miHistorial').mockResolvedValue({
+      data: [{
+        day: '2026-11-10', total: 2, sessions: [
+          { id_session: 's1', date_time: '2026-11-10T15:00:00Z', translation_type: 'voz',
+            signs: [{ word: 'hola' }] },
+          { id_session: 's2', date_time: '2026-11-10T16:00:00Z', translation_type: 'sena',
+            signs: [], generated_text: 'vida' },
+        ],
+      }],
     } as never);
     renderPanel();
 
     await userEvent.click(pestana(/Historial/));
 
-    expect(await screen.findByText('2 traducciones')).toBeInTheDocument();
+    expect(await screen.findAllByText('2 traducciones')).toHaveLength(2);
     expect(screen.getByText('en 1 día')).toBeInTheDocument();
-    expect(screen.getByText('Traducción por voz')).toBeInTheDocument();
-    expect(screen.getByText(/1 seña encontrada — "hola"/)).toBeInTheDocument();
-    expect(screen.getByText(/3 señas encontradas/)).toBeInTheDocument();
+    expect(screen.getByText('Voz → Señas')).toBeInTheDocument();
+    expect(screen.getByText('hola')).toBeInTheDocument();
+    expect(screen.getByText('"vida"')).toBeInTheDocument();
   });
 
   it('should say when there are no translations yet', async () => {
@@ -181,7 +186,7 @@ describe('Panel del usuario · Historial', () => {
   });
 
   it('should show an error when the history cannot be loaded', async () => {
-    vi.spyOn(historyApi, 'list').mockRejectedValue(new Error('500'));
+    vi.spyOn(statsApi, 'miHistorial').mockRejectedValue(new Error('500'));
     renderPanel();
 
     await userEvent.click(pestana(/Historial/));
@@ -310,5 +315,67 @@ describe('Panel del usuario · Valoraciones', () => {
     await userEvent.click(pestana(/Valoraciones/));
 
     expect(await screen.findByText('No se pudo cargar el historial de valoraciones')).toBeInTheDocument();
+  });
+});
+
+describe('Panel del usuario · Eliminar cuenta (HU-21)', () => {
+  async function abrirModal() {
+    await userEvent.click(await screen.findByRole('button', { name: 'Eliminar mi cuenta' }));
+    return screen.getByRole('dialog', { name: '⚠️ Eliminar tu cuenta' });
+  }
+
+  it('should ask for the password and the word ELIMINAR before deleting', async () => {
+    renderPanel();
+    const modal = await abrirModal();
+    const boton = within(modal).getByRole('button', { name: 'Eliminar mi cuenta' });
+
+    expect(boton).toBeDisabled();
+    await userEvent.type(screen.getByLabelText('Confirma tu contraseña *'), 'Password1!');
+    expect(boton).toBeDisabled();
+    await userEvent.type(screen.getByLabelText('Escribe ELIMINAR para confirmar *'), 'eliminar');
+    expect(boton).toBeEnabled();
+  });
+
+  it('should delete the account, close the session and go to the home page', async () => {
+    const eliminar = vi.spyOn(authApi, 'deleteAccount').mockResolvedValue({ data: {} } as never);
+    const logout = vi.fn();
+    renderPanel({ logout });
+    const modal = await abrirModal();
+
+    await userEvent.type(screen.getByLabelText('Confirma tu contraseña *'), 'Password1!');
+    await userEvent.type(screen.getByLabelText('Escribe ELIMINAR para confirmar *'), 'ELIMINAR');
+    await userEvent.click(within(modal).getByRole('button', { name: 'Eliminar mi cuenta' }));
+
+    expect(eliminar).toHaveBeenCalledWith('Password1!');
+    expect(logout).toHaveBeenCalled();
+    expect(await screen.findByText('Portada')).toBeInTheDocument();
+  });
+
+  it.each([
+    [{ response: { status: 401 } }, 'Contraseña incorrecta.'],
+    [{ response: { status: 409, data: { detail: 'Eres el único administrador: asigna otro antes de eliminar tu cuenta.' } } },
+      'Eres el único administrador: asigna otro antes de eliminar tu cuenta.'],
+    [new Error('red caída'), 'No se pudo eliminar la cuenta. Intenta de nuevo.'],
+  ])('should explain why the account was not deleted (%#)', async (falla, mensaje) => {
+    vi.spyOn(authApi, 'deleteAccount').mockRejectedValue(falla);
+    const logout = vi.fn();
+    renderPanel({ logout });
+    const modal = await abrirModal();
+
+    await userEvent.type(screen.getByLabelText('Confirma tu contraseña *'), 'Mala1!');
+    await userEvent.type(screen.getByLabelText('Escribe ELIMINAR para confirmar *'), 'ELIMINAR');
+    await userEvent.click(within(modal).getByRole('button', { name: 'Eliminar mi cuenta' }));
+
+    expect(await screen.findByText(mensaje)).toBeInTheDocument();
+    expect(logout).not.toHaveBeenCalled();
+  });
+
+  it('should close the window with Cancelar', async () => {
+    renderPanel();
+    await abrirModal();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+
+    expect(screen.queryByRole('dialog', { name: '⚠️ Eliminar tu cuenta' })).not.toBeInTheDocument();
   });
 });
