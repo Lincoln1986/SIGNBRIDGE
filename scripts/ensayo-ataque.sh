@@ -50,7 +50,7 @@ base64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 registrar() {
   curl -s -o /dev/null -w '%{http_code}' -X POST "$API/auth/register" \
     -H 'Content-Type: application/json' \
-    -d "{\"first_name\":\"$2\",\"last_name\":\"Ensayo\",\"phone\":\"3001234567\",\"city\":\"Bogotá\",\"address\":\"Calle 1\",\"email\":\"$1\",\"password\":\"$CLAVE\"}"
+    -d "{\"first_name\":\"$2\",\"last_name\":\"Ensayo\",\"phone\":\"3001234567\",\"city\":\"Bogota\",\"address\":\"Calle 1\",\"email\":\"$1\",\"password\":\"$CLAVE\"}"
 }
 token_de() {
   curl -s -X POST "$API/auth/login" -H 'Content-Type: application/json' \
