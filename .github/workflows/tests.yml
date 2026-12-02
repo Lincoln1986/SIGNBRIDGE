@@ -71,6 +71,8 @@ jobs:
           enable-cache: true
       - name: Instalar Python 3.12
         run: uv python install 3.12
+      - name: Librerías del sistema para MediaPipe (libEGL)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgles2
       - name: Instalar dependencias (uv.lock exacto)
         run: uv sync --frozen
       - name: Tests con cobertura (umbral en pyproject.toml)
@@ -154,6 +156,8 @@ jobs:
         with:
           enable-cache: true
       - run: uv python install 3.12
+      - name: Librerías del sistema para MediaPipe (libEGL)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgles2
       - run: uv sync --frozen
       - name: Migraciones de Alembic sobre postgres de pruebas
         run: uv run alembic upgrade head
